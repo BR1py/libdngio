@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone:
+    name: Standalone tests on Debian 13
+    runs-on: ubuntu-24.04
+    container: debian:13
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake git ninja-build pkg-config \
+            libexiv2-dev libjpeg-dev libjxl-dev zlib1g-dev
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: LibRaw/LibRaw
+          ref: c000f42d1fb1bd13d67481f2d79839593e94a4b2
+          path: LibRaw
+          persist-credentials: false
+      - name: Build libdngio with the LibRaw adapter
+        run: |
+          git -C LibRaw apply "$PWD/patches/libraw.patch"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DDNGIO_EXIF=ON \
+            -DDNGIO_LIBRAW_SOURCE_DIR="$PWD/LibRaw" \
+            -DDNGIO_TEST_DNG="$PWD/build/fixture-jxl.dng"
+          cmake --build build --parallel 4
+      - name: Generate the importer fixture and run CTest
+        run: |
+          ./build/dngio_export_test build/fixture-plain.dng build/fixture-jxl.dng
+          ctest --test-dir build --output-on-failure

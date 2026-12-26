@@ -1,0 +1,198 @@
+diff --git a/libraw/libraw.h b/libraw/libraw.h
+index c614b25..52b5737 100644
+--- a/libraw/libraw.h
++++ b/libraw/libraw.h
+@@ -350,8 +350,13 @@ public:
+   virtual int adobe_coeff(unsigned, const char *, int internal_only = 0);
+
+   void set_dng_host(void *);
++  bool supports_native_dng() const;
++  int prepare_native_mosaic_stage3(struct dngio_opcode_plan **stage3);
+
+ protected:
++  const tiff_ifd_t *native_dng_ifd(bool allow_builtin_mosaic = false) const;
++  void native_compressed_dng_load_raw();
++  void native_finish_linear_dng();
+   static void *memmem(char *haystack, size_t haystacklen, char *needle,
+                       size_t needlelen);
+   static char *strcasestr(char *h, const char *n);
+diff --git a/libraw/libraw_internal.h b/libraw/libraw_internal.h
+index 1cb24ee..3bb2b47 100644
+--- a/libraw/libraw_internal.h
++++ b/libraw/libraw_internal.h
+@@ -210,6 +210,7 @@ typedef struct
+
+   unsigned dng_frames[LIBRAW_IFD_MAXCOUNT*2]; /* bits: 0-7: shot_select, 8-15: IFD#, 16-31: low 16 bit of newsubfile type */
+   unsigned short raw_stride;
++  bool native_defer_mosaic_stage3;
+ } unpacker_data_t;
+
+ typedef struct
+@@ -248,6 +249,11 @@ struct tiff_ifd_t
+   libraw_dng_color_t dng_color[2];
+   libraw_dng_levels_t dng_levels;
+   int newsubfiletype;
++  unsigned native_tile_width, native_tile_height;
++  unsigned native_tile_offsets, native_tile_bytes;
++  unsigned native_row_fields, native_column_fields;
++  unsigned native_strip_offsets, native_strip_bytes;
++  int native_planar_configuration, native_subtile_blocks, native_complex_black;
+ };
+
+ struct jhead
+diff --git a/src/decoders/dng.cpp b/src/decoders/dng.cpp
+index eb5b330..b895cef 100644
+--- a/src/decoders/dng.cpp
++++ b/src/decoders/dng.cpp
+@@ -26,11 +26,13 @@ void LibRaw::vc5_dng_load_raw_placeholder()
+     else
+       throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
+ }
++#ifndef USE_DNG_NATIVE
+ void LibRaw::jxl_dng_load_raw_placeholder()
+ {
+   // placeholder only, real decoding implemented in DNG SDK
+   throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
+ }
++#endif
+
+ void LibRaw::adobe_copy_pixel(unsigned row, unsigned col, ushort **rp)
+ {
+@@ -190,6 +192,13 @@ static void jpegErrorExit_d(j_common_ptr /*cinfo*/)
+
+ void LibRaw::lossy_dng_load_raw()
+ {
++#ifdef USE_DNG_NATIVE
++  if(native_dng_ifd())
++  {
++    native_compressed_dng_load_raw();
++    return;
++  }
++#endif
+   if (!image)
+     throw LIBRAW_EXCEPTION_IO_CORRUPT;
+   struct jpeg_decompress_struct cinfo;
+diff --git a/src/decoders/unpack.cpp b/src/decoders/unpack.cpp
+index dcfd794..7b9f321 100644
+--- a/src/decoders/unpack.cpp
++++ b/src/decoders/unpack.cpp
+@@ -483,6 +483,9 @@ int LibRaw::unpack(void)
+       }
+     }
+
++#ifdef USE_DNG_NATIVE
++    native_finish_linear_dng();
++#endif
+     if (imgdata.rawdata.raw_image)
+       crop_masked_pixels(); // calculate black levels
+
+diff --git a/src/metadata/tiff.cpp b/src/metadata/tiff.cpp
+index 5dfafc8..048ce3a 100644
+--- a/src/metadata/tiff.cpp
++++ b/src/metadata/tiff.cpp
+@@ -69,6 +69,13 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+                         len, order, ifp, base);
+       fseek(ifp, savepos, SEEK_SET);
+     }
++    if (tag == 0x0111) // 273, StripOffsets, handled in both TIFF dispatches
++      tiff_ifd[ifd].native_strip_offsets = type == 4 ? len : 0;
++    if (tag == 0x011c && !is_pana_raw) // 284, PlanarConfiguration
++    {
++      tiff_ifd[ifd].native_planar_configuration = len == 1 && type == 3 ? get2() : 2;
++      fseek(ifp, savepos, SEEK_SET);
++    }
+     if (!is_pana_raw)
+     { /* processing of EXIF tags that collide w/ PanasonicRaw tags */
+       switch (tag)
+@@ -641,6 +648,7 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+       tiff_ifd[ifd].extrasamples = (getint(type) & 0xff) + 1024;
+       break;
+     case 0x0117: /* 279, StripByteCounts */
++      tiff_ifd[ifd].native_strip_bytes = type == 4 ? len : 0;
+       if (len > 1 && len < 16384)
+       {
+         INT64 sav = ftell(ifp);
+@@ -677,11 +685,14 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+       break;
+     case 0x0142: /* 322, TileWidth */
+       tiff_ifd[ifd].t_tile_width = getint(type);
++      tiff_ifd[ifd].native_tile_width = tiff_ifd[ifd].t_tile_width;
+       break;
+     case 0x0143: /* 323, TileLength */
+       tiff_ifd[ifd].t_tile_length = getint(type);
++      tiff_ifd[ifd].native_tile_height = tiff_ifd[ifd].t_tile_length;
+       break;
+     case 0x0144: /* 324, TileOffsets */
++      tiff_ifd[ifd].native_tile_offsets = type == 4 ? len : 0;
+       tiff_ifd[ifd].offset = len > 1 ? ftell(ifp) : get4(); // FIXME: get8 for BigTIFF
+       if (len == 1)
+         tiff_ifd[ifd].t_tile_width = tiff_ifd[ifd].t_tile_length = 0;
+@@ -692,6 +703,7 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+       }
+       break;
+     case 0x0145: // 325
++      tiff_ifd[ifd].native_tile_bytes = type == 4 ? len : 0;
+       tiff_ifd[ifd].bytes = len > 1 ? ftell(ifp) : get4(); // FIXME: get8 for BigTIFF
+       break;
+     case 0x014a: /* 330, SubIFDs */
+@@ -1297,6 +1309,7 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+     case 0xf00a: // 61450
+       cblack[4] = cblack[5] = int(MIN(sqrtf((float)len), 64.f));
+     case 0xc61a: /* 50714, BlackLevel */
++      tiff_ifd[ifd].native_complex_black |= len != 1 && len != unsigned(tiff_ifd[ifd].samples);
+       if (tiff_ifd[ifd].samples > 1 &&
+           tiff_ifd[ifd].samples == (int)len) // LinearDNG, per-channel black
+       {
+@@ -1381,6 +1394,7 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+       break;
+     case 0xc61b: /* 50715, BlackLevelDeltaH */
+     case 0xc61c: /* 50716, BlackLevelDeltaV */
++      tiff_ifd[ifd].native_complex_black = 1;
+       for (num = i = 0; i < (int)len && i < 65536; i++)
+         num += getreal(type);
+       if (len > 0)
+@@ -1742,6 +1756,17 @@ int LibRaw::parse_tiff_ifd(INT64 base)
+       tiff_ifd[ifd].dng_levels.parsedfields |= LIBRAW_DNGFM_PREVIEWCS;
+       tiff_ifd[ifd].dng_levels.preview_colorspace = getint(type);
+       break;
++    case 0xc71e: /* 50974, SubTileBlockSize */
++      tiff_ifd[ifd].native_subtile_blocks = 1;
++      break;
++    case 0xc71f: /* 50975, RowInterleaveFactor */
++      tiff_ifd[ifd].native_row_fields = len == 1 && (type == 3 || type == 4)
++          ? getint(type) : UINT_MAX;
++      break;
++    case 0xcd43: /* 52547, ColumnInterleaveFactor */
++      tiff_ifd[ifd].native_column_fields = len == 1 && (type == 3 || type == 4)
++          ? getint(type) : UINT_MAX;
++      break;
+     case 0xc740: /* 51008, OpcodeList1 */
+       tiff_ifd[ifd].dng_levels.parsedfields |= LIBRAW_DNGFM_OPCODE1;
+ 	  if (len < 4 * 1024 * 1024) // 4M per opcode list limit
+diff --git a/src/utils/decoder_info.cpp b/src/utils/decoder_info.cpp
+index eacf1df..917365a 100644
+--- a/src/utils/decoder_info.cpp
++++ b/src/utils/decoder_info.cpp
+@@ -51,7 +51,10 @@ int LibRaw::get_decoder_info(libraw_decoder_info_t *d_info)
+   else if (load_raw == &LibRaw::jxl_dng_load_raw_placeholder)
+   {
+     d_info->decoder_name = "jxl_dng_load_raw_placeholder()";
+-#ifndef USE_DNGSDK
++#ifdef USE_DNG_NATIVE
++    if (!imgdata.idata.filters && imgdata.idata.colors == 3)
++      d_info->decoder_flags = LIBRAW_DECODER_OWNALLOC;
++#elif !defined(USE_DNGSDK)
+     d_info->decoder_flags = LIBRAW_DECODER_UNSUPPORTED_FORMAT;
+ #endif
+   }
+@@ -248,6 +251,10 @@ int LibRaw::get_decoder_info(libraw_decoder_info_t *d_info)
+     d_info->decoder_name = "lossy_dng_load_raw()";
+     d_info->decoder_flags =
+         LIBRAW_DECODER_TRYRAWSPEED | LIBRAW_DECODER_HASCURVE;
++#ifdef USE_DNG_NATIVE
++    if(native_dng_ifd())
++      d_info->decoder_flags = LIBRAW_DECODER_OWNALLOC;
++#endif
+   }
+   else if (load_raw == &LibRaw::kodak_dc120_load_raw)
+   {
