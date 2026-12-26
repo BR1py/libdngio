@@ -24,7 +24,7 @@ index 1cb24ee..3bb2b47 100644
 
    unsigned dng_frames[LIBRAW_IFD_MAXCOUNT*2]; /* bits: 0-7: shot_select, 8-15: IFD#, 16-31: low 16 bit of newsubfile type */
    unsigned short raw_stride;
-+  bool native_defer_mosaic_stage3;
++  unsigned char native_defer_mosaic_stage3;
  } unpacker_data_t;
 
  typedef struct
