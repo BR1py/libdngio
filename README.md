@@ -1,6 +1,8 @@
 # libdngio
 
-libdngio provides a C API for DNG import to libraw, JPEG XL sample decoding, and corrections. It ontains even a writer (export) for the conversion of raw files into DNG format. It should fully support DNG Version 1.7.1.
+libdngio provides a C API for DNG import through LibRaw, JPEG XL sample
+decoding, and DNG corrections. Its writer converts raw sensor samples and
+linear camera RGB to DNG, with support for JPEG XL compression in DNG 1.7.1.
 The LibRaw adapter lets applications read supported DNGs through the normal
 LibRaw open and unpack functions. The adapter has no darktable or Adobe SDK
 dependency. LibRaw is its public dependency. JPEG XL, baseline JPEG, and
