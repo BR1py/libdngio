@@ -9,7 +9,7 @@ dependency. LibRaw is its public dependency. JPEG XL, baseline JPEG, and
 DEFLATE support use private codec libraries.
 
 Call `dngio_version()` from `libdngio.h` to read the linked library's
-version. It returns a library-owned string such as `"1.0.0"`.
+version. It returns a library-owned string such as `"1.1.0"`.
 
 ## License
 
@@ -116,11 +116,13 @@ Uncompressed, lossless JPEG, and lossless JPEG XL also support X-Trans. The writ
 takes the original sensor samples, color matrix, calibration illuminant,
 as-shot neutral, black levels, and white level.
 
-Lossy modes group samples from the same Bayer phase into four fields.
-Tiled output pads the stored image so each tile stays within one field.
-The ActiveArea tag retains
-the requested visible region. Single-strip output keeps the original
-stored dimensions and needs memory for a full-frame encoding buffer.
+Lossless and lossy Bayer JPEG XL modes group samples from the same Bayer
+phase into four fields. Lossy tiled output pads the stored image so each
+tile stays within one field. The `ActiveArea` tag retains the requested
+visible region. Single-strip output keeps the original stored dimensions
+and needs memory for a full-frame encoding buffer. When OpenMP is
+available, tiled JPEG XL encoding uses up to eight workers. Set
+`OMP_NUM_THREADS` to use fewer workers.
 
 Use `dngio_write_bayer_dng_with_options` to set the lossy JPEG XL
 distance. The default is 1.0 and lower values retain more detail.
@@ -144,9 +146,11 @@ multiple exports. Release it with `dngio_free_camera_metadata`.
 Every compression mode supports the same transfer. The writer copies
 capture EXIF, GPS, embedded XMP and IPTC, and supported TIFF MakerNotes.
 It rebuilds metadata directory offsets and uses the exported image's
-dimensions and orientation. For DNG sources, it carries over the
-camera calibration tags. Source camera make and model fill in when the
-caller leaves them unset.
+dimensions and orientation. For DNG sources, it carries over embedded
+color matrices, calibration illuminants, camera calibration matrices,
+and forward matrices. On lossless mosaic exports that preserve the raw
+layout, it also carries over the source noise profile. Source camera
+make and model fill in when the caller leaves them unset.
 
 The writer preserves Adobe-compatible DNG private blocks and packages
 TIFF MakerNotes and supported Sony private metadata in that format.

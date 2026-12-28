@@ -80,8 +80,10 @@ static dngio_status decode_jxl_u16(const void *compressed, size_t compressed_byt
     if((!full_range && info.bits_per_sample != 16)
        || JxlDecoderGetColorAsEncodedProfile(dec, JXL_COLOR_PROFILE_TARGET_ORIGINAL, &original)
               != JXL_DEC_SUCCESS
-       || original.transfer_function != JXL_TRANSFER_FUNCTION_LINEAR)
+       || (original.transfer_function != JXL_TRANSFER_FUNCTION_LINEAR
+           && original.transfer_function != JXL_TRANSFER_FUNCTION_SRGB))
       return DNGIO_UNSUPPORTED;
+    // Keep the stored transfer function for DNG opcodes that undo it.
     if(JxlDecoderSetOutputColorProfile(dec, &original, nullptr, 0) != JXL_DEC_SUCCESS)
       return DNGIO_DECODE_ERROR;
   }

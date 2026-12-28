@@ -1,15 +1,19 @@
 cmake_minimum_required(VERSION 3.18)
-project(libdngio VERSION 1.0.0 LANGUAGES C CXX)
+project(libdngio VERSION 1.1.0 LANGUAGES C CXX)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JXL REQUIRED IMPORTED_TARGET libjxl>=0.11 libjxl_threads>=0.11)
 find_package(JPEG REQUIRED)
+find_package(OpenMP QUIET COMPONENTS CXX)
 
 add_library(dngio src/export.cpp src/export_metadata.cpp src/jxl.cpp src/opcodes.cpp src/stage2.cpp src/version.c)
 target_compile_features(dngio PRIVATE cxx_std_17)
 target_compile_definitions(dngio PRIVATE DNGIO_VERSION="${PROJECT_VERSION}")
 target_include_directories(dngio PUBLIC include)
 target_link_libraries(dngio PRIVATE PkgConfig::JXL JPEG::JPEG)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(dngio PRIVATE OpenMP::OpenMP_CXX)
+endif()
 set_target_properties(dngio PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 option(DNGIO_EXIF "Read source RAW metadata for DNG export with Exiv2" OFF)
@@ -48,7 +52,6 @@ set(DNGIO_LIBRAW_SOURCE_DIR "" CACHE PATH "Build the importer with a patched Lib
 if(DNGIO_LIBRAW_SOURCE_DIR)
   find_package(JPEG REQUIRED)
   find_package(ZLIB REQUIRED)
-  find_package(OpenMP QUIET)
   file(GLOB_RECURSE libraw_sources CONFIGURE_DEPENDS "${DNGIO_LIBRAW_SOURCE_DIR}/src/*.cpp")
   list(FILTER libraw_sources EXCLUDE REGEX "_ph\\.cpp$")
   add_library(dngio_libraw STATIC ${libraw_sources})

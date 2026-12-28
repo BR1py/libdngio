@@ -39,6 +39,13 @@ int main(int argc, char **argv)
   exif["Exif.Photo.PixelXDimension"] = uint32_t(900);
   exif["Exif.GPSInfo.GPSLatitudeRef"] = "N";
   exif["Exif.GPSInfo.GPSLatitude"] = "40/1 30/1 0/1";
+  exif["Exif.Image.CalibrationIlluminant2"] = uint16_t(17);
+  exif["Exif.Image.ColorMatrix2"] = "9/10 0/1 0/1 0/1 1/1 0/1 0/1 0/1 1/1";
+  exif["Exif.Image.CameraCalibration2"] = "1/1 0/1 0/1 0/1 1/1 0/1 0/1 0/1 1/1";
+  exif["Exif.Image.ForwardMatrix2"] = "1/2 1/4 1/4 1/4 1/2 1/4 1/4 1/4 1/2";
+  exif["Exif.Image.NoiseProfile"] = "0.00002 0.000001";
+  exif["Exif.Image.BlackLevel"] = "128 128 128 128";
+  exif["Exif.Image.WhiteLevel"] = uint32_t(5000);
   source->iptcData()["Iptc.Application2.Caption"] = "Metadata fixture";
   source->xmpData()["Xmp.dc.creator"] = "Metadata fixture";
   source->writeMetadata();
@@ -54,7 +61,9 @@ int main(int argc, char **argv)
   {
     file = std::fopen(output_name.c_str(), "wb");
     CHECK(file);
-    const dngio_dng_export_options options{mode, 3, 1.0f, metadata};
+    dngio_dng_export_options options{mode, 3, 1.0f, metadata};
+    const bool keep_noise = mode == DNGIO_DNG_UNCOMPRESSED || mode == DNGIO_DNG_JXL_LOSSLESS;
+    options.preserve_raw_layout = 1;
     CHECK(dngio_write_bayer_dng_with_options(file, pixels.data(), pixels.size(),
                                              width, height, width, &camera, &options) == DNGIO_OK);
     CHECK(!std::fclose(file));
@@ -72,6 +81,18 @@ int main(int argc, char **argv)
     CHECK(value("Exif.Photo.ExposureTime") == "1/250");
     CHECK(value("Exif.Photo.PixelXDimension") == "64");
     CHECK(value("Exif.GPSInfo.GPSLatitude") == "40/1 30/1 0/1");
+    for(const auto *key : {"Exif.Image.CalibrationIlluminant2", "Exif.Image.ColorMatrix2",
+                           "Exif.Image.CameraCalibration2", "Exif.Image.ForwardMatrix2"})
+      CHECK(!value(key).empty() && value(key) == source->exifData()[key].toString());
+    CHECK(value("Exif.Image.NoiseProfile") ==
+          (keep_noise ? source->exifData()["Exif.Image.NoiseProfile"].toString() : ""));
+    CHECK(value("Exif.Image.BlackLevel") == source->exifData()["Exif.Image.BlackLevel"].toString());
+    CHECK(value("Exif.Image.WhiteLevel") == "5000");
+    if(mode == DNGIO_DNG_UNCOMPRESSED)
+    {
+      CHECK(value("Exif.Image.DNGVersion") == "1 3 0 0");
+      CHECK(value("Exif.Image.DNGBackwardVersion") == "1 1 0 0");
+    }
     CHECK(output->iptcData()["Iptc.Application2.Caption"].toString() == "Metadata fixture");
     CHECK(!source->xmpPacket().empty() && output->xmpPacket() == source->xmpPacket());
   }

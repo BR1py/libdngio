@@ -205,21 +205,26 @@ bool keep_image_tag(uint16_t tag)
 
 void copy_exif(const Exiv2::ExifData &exif, dngio_dng_metadata &metadata)
 {
+  const bool dng = exif.findKey(Exiv2::ExifKey("Exif.Image.DNGVersion")) != exif.end();
   for(const auto &item : exif)
   {
     const auto group = item.groupName();
     const auto id = item.tag();
     const bool root = group == "Image";
     const bool raw = root || group == "SubImage1";
-    const bool calibration = (id >= 50721 && id <= 50729) || id == 50778 || id == 50779;
-    const bool layout = id == 50829 || id == 50719 || id == 50720 || id == 51022;
-    auto *target = root && calibration ? &metadata.calibration
+    const bool noise = raw && id == dngio::noise_profile_tag;
+    const bool layout = id == 50829 || id == 50719 || id == 50720 || id == 51022
+                        || (dng && id >= 50713 && id <= 50717);
+    auto *target = root && dngio::is_calibration_tag(id) ? &metadata.calibration
                    : raw && layout ? &metadata.raw_layout
                    : group == "Image" && keep_image_tag(id) ? &metadata.image
                    : group == "Photo" ? &metadata.photo
                    : group == "GPSInfo" ? &metadata.gps
                    : group == "Iop" && id <= 2 ? &metadata.interoperability : nullptr;
-    if(!target) continue;
+    if(!target && !noise) continue;
+    if(noise && (item.typeId() != Exiv2::tiffDouble || (item.count() != 2 && item.count() != 6)
+                 || (root && metadata.noise_profile.id)))
+      continue;
     if(group == "Photo" && item.tagName().compare(0, 2, "0x") == 0) continue;
     if(group == "GPSInfo" && id > 31) continue;
     // These are pointers or properties of the source image layout.
@@ -234,10 +239,19 @@ void copy_exif(const Exiv2::ExifData &exif, dngio_dng_metadata &metadata)
     if(type < 1 || type > 12 || !count || !size || size > metadata_limit || !unit
        || count > size / unit || count * unit != size || item.sizeDataArea())
       continue;
-    if(std::any_of(target->begin(), target->end(), [id](const Tag &tag) { return tag.id == id; })) continue;
     Bytes bytes(size);
     if(item.copy(bytes.data(), Exiv2::littleEndian) == size)
-      target->push_back({id, uint16_t(type), uint32_t(count), std::move(bytes)});
+    {
+      Tag tag{id, uint16_t(type), uint32_t(count), std::move(bytes)};
+      if(noise) metadata.noise_profile = std::move(tag);
+      else
+      {
+        const auto existing = std::find_if(target->begin(), target->end(),
+                                           [id](const Tag &entry) { return entry.id == id; });
+        if(existing == target->end()) target->push_back(std::move(tag));
+        else if(target == &metadata.raw_layout && !root) *existing = std::move(tag);
+      }
+    }
   }
 }
 

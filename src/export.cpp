@@ -18,6 +18,10 @@
 #include <new>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace
 {
 using dngio::Bytes;
@@ -90,7 +94,8 @@ struct Writer
   }
 };
 
-dngio_status encode_jpeg_xl(Writer &writer, const uint16_t *samples, uint32_t width,
+template<typename Write>
+dngio_status encode_jpeg_xl(Write write, const uint16_t *samples, uint32_t width,
                            uint32_t rows, unsigned channels, int effort, float distance, bool single_strip)
 {
   std::unique_ptr<void, decltype(&JxlThreadParallelRunnerDestroy)> runner(nullptr, JxlThreadParallelRunnerDestroy);
@@ -148,7 +153,7 @@ dngio_status encode_jpeg_xl(Writer &writer, const uint16_t *samples, uint32_t wi
     size_t available = chunk.size();
     const auto status = JxlEncoderProcessOutput(encoder.get(), &next, &available);
     if(status != JXL_ENC_SUCCESS && status != JXL_ENC_NEED_MORE_OUTPUT) return DNGIO_ENCODE_ERROR;
-    const auto written = writer.write(chunk.data(), chunk.size() - available);
+    const auto written = write(chunk.data(), chunk.size() - available);
     if(written != DNGIO_OK || status == JXL_ENC_SUCCESS) return written;
   }
 }
@@ -380,7 +385,7 @@ dngio_status write_metadata(Writer &writer, std::vector<Tag> &raw, const dngio_d
     const auto shared = [](uint16_t id)
     {
       return id == 271 || id == 272 || (id >= 50706 && id <= 50708)
-             || (id >= 50721 && id <= 50729) || id == 50778 || id == 50779 || id == 50827;
+             || dngio::is_calibration_tag(id) || id == 50827;
     };
     for(const auto &tag : raw)
       if(shared(tag.id)) root.push_back(tag);
@@ -472,6 +477,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
      || (lossy && !(distance > 0 && distance <= 25)))
     return DNGIO_INVALID_ARGUMENT;
   const auto &m = *metadata;
+  const bool interleaved = lossy_mosaic || (compression == DNGIO_DNG_JXL_LOSSLESS && !linear && !m.xtrans);
   if(!valid_camera_name(m.unique_camera_model)
      || (m.camera_make && !valid_camera_name(m.camera_make))
      || (m.camera_model && !valid_camera_name(m.camera_model))
@@ -559,34 +565,103 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
     std::vector<uint32_t> offsets, counts;
     if(jxl)
     {
-      std::vector<uint16_t> tile(static_cast<size_t>(block_samples));
-      for(uint32_t y = 0; y < stored_height; y += block_height)
-        for(uint32_t x = 0; x < stored_width; x += block_width)
+      const uint32_t tiles_x = (stored_width + block_width - 1) / block_width;
+      const uint32_t tile_count = tiles_x * ((stored_height + block_height - 1) / block_height);
+      const auto fill_tile = [&](uint32_t index, uint16_t *tile)
+      {
+        const uint32_t x = (index % tiles_x) * block_width;
+        const uint32_t y = (index / tiles_x) * block_height;
+        if(interleaved)
         {
-          if(lossy_mosaic)
+          for(uint32_t row = 0; row < block_height; ++row)
           {
-            for(uint32_t row = 0; row < block_height; ++row)
-            {
-              const auto *pixels = samples + size_t(sensor_coordinate(y + row, stored_height, height)) * row_stride;
-              for(uint32_t col = 0; col < block_width; ++col)
-                tile[size_t(row) * block_width + col] = pixels[sensor_coordinate(x + col, stored_width, width)];
-            }
+            const auto *pixels = samples + size_t(sensor_coordinate(y + row, stored_height, height)) * row_stride;
+            for(uint32_t col = 0; col < block_width; ++col)
+              tile[size_t(row) * block_width + col] = pixels[sensor_coordinate(x + col, stored_width, width)];
           }
-          else
-          {
-            const auto rows = std::min(tile_size, height - y);
-            const auto columns = std::min(tile_size, width - x);
-            if(rows != tile_size || columns != tile_size) std::fill(tile.begin(), tile.end(), 0);
-            for(uint32_t row = 0; row < rows; ++row)
-              std::copy_n(samples + size_t(y + row) * row_stride + size_t(x) * channels,
-                          size_t(columns) * channels, tile.data() + size_t(row) * tile_size * channels);
-          }
+        }
+        else
+        {
+          const auto rows = std::min(block_height, height - y);
+          const auto columns = std::min(block_width, width - x);
+          if(rows != block_height || columns != block_width) std::fill_n(tile, block_samples, 0);
+          for(uint32_t row = 0; row < rows; ++row)
+            std::copy_n(samples + size_t(y + row) * row_stride + size_t(x) * channels,
+                        size_t(columns) * channels, tile + size_t(row) * block_width * channels);
+        }
+      };
+
+      int workers = 1;
+#ifdef _OPENMP
+      if(!single_strip && !omp_in_parallel())
+        workers = std::min({8, int(tile_count), omp_get_max_threads(), omp_get_thread_limit()});
+#endif
+      offsets.reserve(tile_count);
+      counts.reserve(tile_count);
+      if(workers == 1)
+      {
+        std::vector<uint16_t> tile(static_cast<size_t>(block_samples));
+        const auto write = [&](const uint8_t *data, size_t size) { return writer.write(data, size); };
+        for(uint32_t index = 0; index < tile_count; ++index)
+        {
+          fill_tile(index, tile.data());
           offsets.push_back(writer.offset);
-          const auto status = encode_jpeg_xl(writer, tile.data(), block_width, block_height, channels,
+          const auto status = encode_jpeg_xl(write, tile.data(), block_width, block_height, channels,
                                              effort, distance, single_strip);
           if(status != DNGIO_OK) return status;
           counts.push_back(writer.offset - offsets.back());
         }
+      }
+#ifdef _OPENMP
+      else
+      {
+        struct TileResult
+        {
+          Bytes bytes;
+          dngio_status status;
+        };
+        // Keep only a bounded batch of encoded tiles and write them in TIFF order.
+        const auto batch_size = std::min(tile_count, uint32_t(workers * 4));
+        std::vector<TileResult> results(batch_size);
+        std::vector<uint16_t> tiles(size_t(workers) * block_samples);
+        for(uint32_t first = 0; first < tile_count;)
+        {
+          const int batch = int(std::min(batch_size, tile_count - first));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+          for(int slot = 0; slot < batch; ++slot)
+          {
+            auto &result = results[slot];
+            result.bytes.clear();
+            auto *tile = tiles.data() + size_t(omp_get_thread_num()) * block_samples;
+            fill_tile(first + slot, tile);
+            const auto write = [&](const uint8_t *data, size_t size)
+            {
+              result.bytes.insert(result.bytes.end(), data, data + size);
+              return DNGIO_OK;
+            };
+            try
+            {
+              result.status = encode_jpeg_xl(write, tile, block_width, block_height, channels,
+                                              effort, distance, false);
+            }
+            catch(const std::bad_alloc &)
+            {
+              result.status = DNGIO_OUT_OF_MEMORY;
+            }
+          }
+          for(int slot = 0; slot < batch; ++slot)
+          {
+            const auto &result = results[slot];
+            if(result.status != DNGIO_OK) return result.status;
+            offsets.push_back(writer.offset);
+            const auto status = writer.write(result.bytes.data(), result.bytes.size());
+            if(status != DNGIO_OK) return status;
+            counts.push_back(writer.offset - offsets.back());
+          }
+          first += batch;
+        }
+      }
+#endif
     }
     else if(baseline_jpeg || lossless_jpeg)
     {
@@ -615,11 +690,19 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
       counts.push_back(writer.offset - offsets.back());
     }
 
-    const auto version = jxl ? integers(50706, Byte, {1, 7, 1, 0})
-                         : baseline_jpeg ? integers(50706, Byte, {1, 4, 0, 0})
-                         : integers(50706, Byte, {1, 1, 0, 0});
-    auto backward = version;
-    backward.id = 50707;
+    const auto *source_metadata = options->source_metadata;
+    const bool keep_noise = source_metadata && source_metadata->noise_profile.id
+                            && options->preserve_raw_layout && !linear && !lossy;
+    const auto backward = jxl ? integers(50707, Byte, {1, 7, 1, 0})
+                          : baseline_jpeg ? integers(50707, Byte, {1, 4, 0, 0})
+                          : integers(50707, Byte, {1, 1, 0, 0});
+    auto version = backward;
+    version.id = 50706;
+    if(version.data[1] < 3 && keep_noise) version.data[1] = 3;
+    else if(version.data[1] < 2 && source_metadata
+            && std::any_of(source_metadata->calibration.begin(), source_metadata->calibration.end(),
+                           [](const Tag &tag) { return dngio::is_dng12_calibration_tag(tag.id); }))
+      version.data[1] = 2;
     std::vector<Tag> tags{
       integers(254, Long, {0}), integers(256, Long, {stored_width}), integers(257, Long, {stored_height}),
       integers(259, Short, {jxl ? 52546U : baseline_jpeg ? 34892U : lossless_jpeg ? 7U : 1U}),
@@ -630,6 +713,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
       fractions(50721, SRational, matrix), fractions(50728, Rational, neutral),
       integers(50778, Short, {m.illuminant}), integer_tag(50829, Long, active)
     };
+    if(keep_noise) tags.push_back(source_metadata->noise_profile);
     if(linear)
     {
       const unsigned bits = baseline_jpeg ? 8 : 16;
@@ -676,7 +760,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
       std::memcpy(&distance_bits, &distance, sizeof(distance_bits));
       tags.push_back(integers(52553, Float, {distance_bits}));
       if(effort) tags.push_back(integers(52554, Long, {uint32_t(effort)}));
-      if(lossy_mosaic)
+      if(interleaved)
       {
         tags.push_back(integers(50975, Long, {2}));
         tags.push_back(integers(52547, Long, {2}));
