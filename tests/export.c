@@ -38,8 +38,8 @@ int main(int argc, char **argv)
   for(int mode = DNGIO_DNG_UNCOMPRESSED; mode <= DNGIO_DNG_JXL_LOSSY_SINGLE; ++mode)
   {
     const int lossy = mode >= DNGIO_DNG_JXL_LOSSY_TILED;
-    const unsigned stored_width = mode == DNGIO_DNG_JXL_LOSSY_TILED ? 512 : WIDTH;
-    const unsigned stored_height = mode == DNGIO_DNG_JXL_LOSSY_TILED ? 512 : HEIGHT;
+    const unsigned stored_width = mode == DNGIO_DNG_JXL_LOSSY_TILED ? 1024 : WIDTH;
+    const unsigned stored_height = mode == DNGIO_DNG_JXL_LOSSY_TILED ? 1024 : HEIGHT;
     FILE *file = argc > 1 + mode ? fopen(argv[1 + mode], "w+b") : tmpfile();
     CHECK(file);
     CHECK(dngio_write_bayer_dng(file, &source[0][0], WIDTH * HEIGHT, WIDTH, HEIGHT, STRIDE, &metadata, mode, 3)

@@ -526,7 +526,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
 
   try
   {
-    constexpr uint32_t tile_size = 256;
+    constexpr uint32_t tile_size = 512;
     constexpr uint32_t field_alignment = 2 * tile_size;
     const uint32_t stored_width = lossy_tiled ? (width + field_alignment - 1) / field_alignment * field_alignment : width;
     const uint32_t stored_height = lossy_tiled ? (height + field_alignment - 1) / field_alignment * field_alignment : height;

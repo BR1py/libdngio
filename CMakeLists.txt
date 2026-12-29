@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(libdngio VERSION 1.1.0 LANGUAGES C CXX)
+project(libdngio VERSION 1.1.1 LANGUAGES C CXX)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JXL REQUIRED IMPORTED_TARGET libjxl>=0.11 libjxl_threads>=0.11)

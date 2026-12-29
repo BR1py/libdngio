@@ -9,7 +9,7 @@ dependency. LibRaw is its public dependency. JPEG XL, baseline JPEG, and
 DEFLATE support use private codec libraries.
 
 Call `dngio_version()` from `libdngio.h` to read the linked library's
-version. It returns a library-owned string such as `"1.1.0"`.
+version. It returns a library-owned string such as `"1.1.1"`.
 
 ## License
 
@@ -116,9 +116,11 @@ Uncompressed, lossless JPEG, and lossless JPEG XL also support X-Trans. The writ
 takes the original sensor samples, color matrix, calibration illuminant,
 as-shot neutral, black levels, and white level.
 
-Lossless and lossy Bayer JPEG XL modes group samples from the same Bayer
-phase into four fields. Lossy tiled output pads the stored image so each
-tile stays within one field. The `ActiveArea` tag retains the requested
+Starting with libdngio 1.1.1, tiled JPEG XL export uses fixed 512×512 tiles
+for both lossless and lossy output. Lossless and lossy Bayer JPEG XL modes
+group samples from the same Bayer phase into four fields. Lossy tiled output
+rounds the stored width and height up to multiples of 1024 so each tile stays
+within one field. The `ActiveArea` tag retains the requested
 visible region. Single-strip output keeps the original stored dimensions
 and needs memory for a full-frame encoding buffer. When OpenMP is
 available, tiled JPEG XL encoding uses up to eight workers. Set
