@@ -9,7 +9,7 @@ dependency. LibRaw is its public dependency. JPEG XL, baseline JPEG, and
 DEFLATE support use private codec libraries.
 
 Call `dngio_version()` from `libdngio.h` to read the linked library's
-version. It returns a library-owned string such as `"1.1.1"`.
+version. It returns a library-owned string such as `"1.2.0"`.
 
 ## License
 
@@ -76,7 +76,7 @@ code value.
 The CPU opcode API applies MapTable, MapPolynomial, GainMap, TrimBounds,
 DeltaPerRow, DeltaPerColumn, ScalePerRow, and ScalePerColumn in list order.
 Stage 1 uses raw sample units before linearization. It also repairs defects
-in 16-bit Bayer mosaics using FixBadPixelsConstant and FixBadPixelsList.
+in Bayer mosaics using FixBadPixelsConstant and FixBadPixelsList.
 Stage 3 supports FixVignetteRadial, WarpRectilinear, WarpRectilinear2,
 and WarpFisheye on normalized RGB buffers.
 
@@ -102,10 +102,18 @@ mosaics, apply Stage 3 after demosaicing.
    Use `dngio_opcode_output_bounds` to read the dimensions and release
    the plan with `dngio_free_opcodes`.
 
-The adapter accepts 16-bit JPEG XL mosaics. For 16-bit uncompressed and
-lossless JPEG mosaics, it also accepts supported Stage 1 and Stage 2
-corrections and deferred Stage 3 corrections. Some calibration
-or storage layouts can make a file unsupported.
+Call `dngio_libraw_skip_lens_corrections` after opening a DNG and before
+preparing a Stage 3 plan or unpacking. This skips Stage 3 optical warps,
+radial vignetting, and gain maps. Stage 1 and Stage 2 sensor corrections
+still apply. If all Stage 3 operations are skipped, preparing a mosaic
+Stage 3 plan succeeds and returns a null plan.
+
+The adapter accepts JPEG XL mosaics with 8 to 16 bits per sample, subject
+to the supported storage and calibration layouts. It also accepts
+uncompressed and lossless JPEG mosaics in that sample depth range with
+supported Stage 1 and Stage 2 corrections and deferred Stage 3 corrections.
+The decoder keeps the original integer values for Stage 1. When a file
+omits `WhiteLevel`, the default is `2^BitsPerSample - 1`.
 
 ## Export a DNG
 
@@ -128,6 +136,12 @@ available, tiled JPEG XL encoding uses up to eight workers. Set
 
 Use `dngio_write_bayer_dng_with_options` to set the lossy JPEG XL
 distance. The default is 1.0 and lower values retain more detail.
+Set `dngio_dng_export_options.bits_per_sample` to 10, 12, 14, or 16 to
+choose the stored sample depth. A zero value selects the default of 16 bits,
+or 8 bits for baseline JPEG LinearRaw. Supply samples and levels in the
+requested range. The writer packs those values without scaling them to the
+chosen depth.
+
 Select a lossy LinearRaw mode to interpolate a mosaic to camera RGB
 and encode it with baseline JPEG or JPEG XL. Use `dngio_write_linear_dng`
 if you already have normalized camera RGB. Both writers accept optional

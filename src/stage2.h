@@ -19,6 +19,10 @@ dngio_status dngio_prepare_polynomial(const uint8_t *bytes, size_t size, uint32_
                                       bool raw_units = false, unsigned *plane_count = nullptr);
 void dngio_apply_polynomial(const dngio_stage2_plan &plan, uint16_t *samples, unsigned channels);
 bool dngio_can_defer_mosaic_stage3(const dngio_opcode_plan &plan);
+dngio_status dngio_prepare_dng_opcodes(const void *opcodes, size_t opcode_bytes,
+                                      unsigned stage, uint32_t width, uint32_t height,
+                                      unsigned channels, double aspect, bool skip_lens,
+                                      dngio_opcode_plan **plan);
 bool dngio_opcodes_require_copy(const dngio_opcode_plan &plan);
 
 #endif

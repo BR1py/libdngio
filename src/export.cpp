@@ -96,7 +96,7 @@ struct Writer
 
 template<typename Write>
 dngio_status encode_jpeg_xl(Write write, const uint16_t *samples, uint32_t width,
-                           uint32_t rows, unsigned channels, int effort, float distance, bool single_strip)
+                           uint32_t rows, unsigned channels, unsigned bits, int effort, float distance, bool single_strip)
 {
   std::unique_ptr<void, decltype(&JxlThreadParallelRunnerDestroy)> runner(nullptr, JxlThreadParallelRunnerDestroy);
   std::unique_ptr<JxlEncoder, decltype(&JxlEncoderDestroy)> encoder(JxlEncoderCreate(nullptr), JxlEncoderDestroy);
@@ -123,7 +123,7 @@ dngio_status encode_jpeg_xl(Write write, const uint16_t *samples, uint32_t width
   JxlEncoderInitBasicInfo(&info);
   info.xsize = width;
   info.ysize = rows;
-  info.bits_per_sample = 16;
+  info.bits_per_sample = bits;
   info.num_color_channels = channels;
   info.uses_original_profile = distance == 0 ? JXL_TRUE : JXL_FALSE;
   JxlColorEncoding color;
@@ -138,8 +138,10 @@ dngio_status encode_jpeg_xl(Write write, const uint16_t *samples, uint32_t width
 
   auto *frame = JxlEncoderFrameSettingsCreate(encoder.get(), nullptr);
   const JxlPixelFormat format{channels, JXL_TYPE_UINT16, JXL_NATIVE_ENDIAN, 0};
+  const JxlBitDepth depth{JXL_BIT_DEPTH_FROM_CODESTREAM, 0, 0};
   if(!frame || (distance == 0 ? JxlEncoderSetFrameLossless(frame, JXL_TRUE)
                               : JxlEncoderSetFrameDistance(frame, distance)) != JXL_ENC_SUCCESS
+     || (bits != 16 && JxlEncoderSetFrameBitDepth(frame, &depth) != JXL_ENC_SUCCESS)
      || (effort && JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT, effort) != JXL_ENC_SUCCESS)
      || JxlEncoderAddImageFrame(frame, &format, samples,
                                 size_t(width) * rows * channels * sizeof(*samples)) != JXL_ENC_SUCCESS)
@@ -159,12 +161,12 @@ dngio_status encode_jpeg_xl(Write write, const uint16_t *samples, uint32_t width
 }
 
 dngio_status encode_lossless_jpeg(Writer &writer, const uint16_t *samples, uint32_t width,
-                                  uint32_t height, size_t stride, unsigned channels)
+                                  uint32_t height, size_t stride, unsigned channels, unsigned depth)
 {
   // SOF3 with predictor 1. The DC table assigns a five-bit canonical
   // code to each residual category, including 16.
   Bytes header{
-    0xff, 0xd8, 0xff, 0xc3, 0, uint8_t(8 + 3 * channels), 16,
+    0xff, 0xd8, 0xff, 0xc3, 0, uint8_t(8 + 3 * channels), uint8_t(depth),
     uint8_t(height >> 8), uint8_t(height), uint8_t(width >> 8), uint8_t(width), uint8_t(channels)
   };
   for(unsigned c = 1; c <= channels; ++c) header.insert(header.end(), {uint8_t(c), 0x11, 0});
@@ -178,6 +180,7 @@ dngio_status encode_lossless_jpeg(Writer &writer, const uint16_t *samples, uint3
 
   Bytes entropy;
   entropy.reserve(size_t(width) * 6 + 4);
+  const int half = 1 << (depth - 1);
   uint32_t bits = 0;
   unsigned used = 0;
   const auto emit = [&](uint32_t value, unsigned count)
@@ -198,7 +201,7 @@ dngio_status encode_lossless_jpeg(Writer &writer, const uint16_t *samples, uint3
     for(size_t x = 0; x < size_t(width) * channels; ++x)
     {
       const int prediction = x >= channels ? *(row + x - channels)
-                           : y ? *(row + x - stride) : 32768;
+                           : y ? *(row + x - stride) : half;
       const int difference = int(row[x]) - prediction;
       const int residual = difference > 32767 ? difference - 65536
                            : difference < -32768 ? difference + 65536 : difference;
@@ -466,6 +469,10 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
   const bool lossy_tiled = compression == DNGIO_DNG_JXL_LOSSY_TILED;
   const bool lossy_mosaic = lossy_tiled || single_strip;
   const bool baseline_jpeg = compression == DNGIO_DNG_JPEG_LOSSY_LINEAR;
+  const unsigned bits = options->bits_per_sample ? options->bits_per_sample : baseline_jpeg ? 8 : 16;
+  if(baseline_jpeg ? bits != 8 : (bits != 10 && bits != 12 && bits != 14 && bits != 16))
+    return DNGIO_INVALID_ARGUMENT;
+  const auto max_code = (1U << bits) - 1;
   const bool lossless_jpeg = compression == DNGIO_DNG_JPEG_LOSSLESS;
   const bool lossy = lossy_mosaic || compression == DNGIO_DNG_JXL_LOSSY_LINEAR;
   const bool jxl = lossy || compression == DNGIO_DNG_JXL_LOSSLESS;
@@ -486,8 +493,15 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
     return DNGIO_INVALID_ARGUMENT;
   if(!linear)
   {
-    if(!m.white_level || *std::max_element(m.black_level, m.black_level + 4) >= m.white_level)
+    if(!m.white_level || m.white_level > max_code || *std::max_element(m.black_level, m.black_level + 4) >= m.white_level)
       return DNGIO_INVALID_ARGUMENT;
+    if(bits != 16)
+      for(uint32_t y = 0; y < height; ++y)
+      {
+        const auto *row = samples + size_t(y) * row_stride;
+        if(std::any_of(row, row + row_samples, [&](uint16_t v) { return v > max_code; }))
+          return DNGIO_INVALID_ARGUMENT;
+      }
     if(m.xtrans)
     {
       if(lossy_mosaic) return DNGIO_UNSUPPORTED;
@@ -526,6 +540,17 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
 
   try
   {
+    std::vector<uint16_t> reduced;
+    if(linear && bits != 16 && !baseline_jpeg)
+    {
+      reduced.resize(row_samples * height);
+      for(uint32_t y = 0; y < height; ++y)
+        std::transform(samples + size_t(y) * row_stride, samples + size_t(y) * row_stride + row_samples,
+                       reduced.data() + size_t(y) * row_samples,
+                       [=](uint16_t v) { return uint16_t((uint32_t(v) * max_code + 32767) / 65535); });
+      samples = reduced.data();
+      row_stride = row_samples;
+    }
     constexpr uint32_t tile_size = 512;
     constexpr uint32_t field_alignment = 2 * tile_size;
     const uint32_t stored_width = lossy_tiled ? (width + field_alignment - 1) / field_alignment * field_alignment : width;
@@ -536,7 +561,8 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
     if(stored_width > UINT16_MAX || stored_height > UINT16_MAX
        || block_samples > std::vector<uint16_t>().max_size())
       return DNGIO_UNSUPPORTED;
-    if(!jxl && !baseline_jpeg && !lossless_jpeg && 8 + uint64_t(width) * height * channels * 2 > file_limit)
+    const size_t scanline_size = (row_samples * bits + 7) / 8;
+    if(!jxl && !baseline_jpeg && !lossless_jpeg && 8 + uint64_t(scanline_size) * height > file_limit)
       return DNGIO_UNSUPPORTED;
     const unsigned phase = (active[0] & 1) * 2 + (active[1] & 1);
     std::array<uint16_t, 4> black;
@@ -606,7 +632,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
         {
           fill_tile(index, tile.data());
           offsets.push_back(writer.offset);
-          const auto status = encode_jpeg_xl(write, tile.data(), block_width, block_height, channels,
+          const auto status = encode_jpeg_xl(write, tile.data(), block_width, block_height, channels, bits,
                                              effort, distance, single_strip);
           if(status != DNGIO_OK) return status;
           counts.push_back(writer.offset - offsets.back());
@@ -641,7 +667,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
             };
             try
             {
-              result.status = encode_jpeg_xl(write, tile, block_width, block_height, channels,
+              result.status = encode_jpeg_xl(write, tile, block_width, block_height, channels, bits,
                                               effort, distance, false);
             }
             catch(const std::bad_alloc &)
@@ -668,21 +694,39 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
       offsets.push_back(writer.offset);
       const auto status = baseline_jpeg ? encode_baseline_jpeg(writer, samples, width, height, row_stride,
                                                                options->jpeg_quality)
-                                        : encode_lossless_jpeg(writer, samples, width, height, row_stride, channels);
+                                        : encode_lossless_jpeg(writer, samples, width, height, row_stride, channels, bits);
       if(status != DNGIO_OK) return status;
       counts.push_back(writer.offset - offsets.back());
     }
     else
     {
-      Bytes scanline(row_samples * 2);
+      Bytes scanline(scanline_size);
       offsets.push_back(writer.offset);
       for(uint32_t row = 0; row < height; ++row)
       {
         const auto *pixels = samples + size_t(row) * row_stride;
-        for(size_t col = 0; col < row_samples; ++col)
+        if(bits == 16)
+          for(size_t col = 0; col < row_samples; ++col)
+          {
+            scanline[2 * col] = uint8_t(pixels[col]);
+            scanline[2 * col + 1] = uint8_t(pixels[col] >> 8);
+          }
+        else
         {
-          scanline[2 * col] = uint8_t(pixels[col]);
-          scanline[2 * col + 1] = uint8_t(pixels[col] >> 8);
+          uint32_t buffer = 0;
+          unsigned pending = 0;
+          auto dest = scanline.begin();
+          for(size_t col = 0; col < row_samples; ++col)
+          {
+            buffer = (buffer << bits) | pixels[col];
+            pending += bits;
+            while(pending >= 8)
+            {
+              pending -= 8;
+              *dest++ = uint8_t(buffer >> pending);
+            }
+          }
+          if(pending) *dest = uint8_t(buffer << (8 - pending));
         }
         const auto status = writer.write(scanline.data(), scanline.size());
         if(status != DNGIO_OK) return status;
@@ -716,7 +760,6 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
     if(keep_noise) tags.push_back(source_metadata->noise_profile);
     if(linear)
     {
-      const unsigned bits = baseline_jpeg ? 8 : 16;
       tags.push_back(integers(258, Short, {bits, bits, bits}));
       const unsigned white = (1U << bits) - 1;
       tags.push_back(integers(50717, Long, {white, white, white}));
@@ -724,7 +767,7 @@ static dngio_status write_dng(FILE *output, const uint16_t *samples, size_t capa
     }
     else
     {
-      tags.push_back(integers(258, Short, {16}));
+      tags.push_back(integers(258, Short, {bits}));
       tags.push_back(integers(33421, Short, {repeat, repeat}));
       tags.push_back(integer_tag(33422, Byte, pattern));
       tags.push_back(integers(50710, Byte, {0, 1, 2}));

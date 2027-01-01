@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(condition) do { \
   if(!(condition)) { fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } \
@@ -10,11 +11,14 @@
 
 int main(int argc, char **argv)
 {
+  const int reduced = argc > 1 && !strcmp(argv[1], "--14-bit");
+  if(reduced) { --argc; ++argv; }
   enum { WIDTH = 291, HEIGHT = 303, STRIDE = 299 };
   static uint16_t source[HEIGHT][STRIDE];
   for(unsigned y = 0; y < HEIGHT; ++y)
     for(unsigned x = 0; x < STRIDE; ++x)
-      source[y][x] = (uint16_t)(4000 + 8500 * (2 * (y & 1) + (x & 1)) + y * 31 + x * 37 + (x ^ y) % 17);
+      source[y][x] = (uint16_t)((4000 + 8500 * (2 * (y & 1) + (x & 1)) + y * 31 + x * 37 + (x ^ y) % 17)
+                               >> (reduced ? 2 : 0));
   dngio_bayer_metadata metadata = {
     .cfa = {0, 1, 1, 2},
     .black_level = {512, 520, 530, 540},
@@ -28,6 +32,11 @@ int main(int argc, char **argv)
     .camera_make = "libdngio",
     .camera_model = "Bayer export test",
   };
+  if(reduced)
+  {
+    metadata.white_level >>= 2;
+    for(unsigned i = 0; i < 4; ++i) metadata.black_level[i] >>= 2;
+  }
   CHECK(argc == 1 || argc == 3 || argc == 5 || argc == 6);
   dngio_dng_metadata *source_metadata = NULL;
   if(argc == 6)
@@ -46,6 +55,7 @@ int main(int argc, char **argv)
           == DNGIO_INVALID_ARGUMENT);
     CHECK(ftell(file) == 0);
     dngio_dng_export_options options = {mode, 3, 0, source_metadata};
+    options.bits_per_sample = reduced ? 14 : 0;
     if(lossy)
     {
       CHECK(dngio_write_bayer_dng_with_options(file, &source[0][0], sizeof(source) / sizeof(uint16_t),
@@ -62,6 +72,7 @@ int main(int argc, char **argv)
     fclose(file);
     libraw_data_t *raw = libraw_init(0);
     CHECK(raw && libraw_open_buffer(raw, bytes, (size_t)length) == 0);
+    CHECK(raw->color.raw_bps == (reduced ? 14U : 16U));
     CHECK(raw->idata.dng_version == (mode == DNGIO_DNG_UNCOMPRESSED ? 0x01010000 : 0x01070100));
     if(mode != DNGIO_DNG_UNCOMPRESSED) CHECK(dngio_libraw_supports_dng(raw));
     CHECK(libraw_unpack(raw) == 0);

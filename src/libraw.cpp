@@ -114,6 +114,8 @@ struct Corrections
   uint32_t width, height;
 };
 
+enum Stage3Mode : unsigned char { defer_stage3 = 1, skip_lens = 2 };
+
 bool linear_levels(const tiff_ifd_t &ifd, double (&black)[3], double (&white)[3])
 {
   const auto &levels = ifd.dng_levels;
@@ -132,11 +134,11 @@ bool linear_levels(const tiff_ifd_t &ifd, double (&black)[3], double (&white)[3]
 double mosaic_white(const tiff_ifd_t &ifd)
 {
   return (ifd.dng_levels.parsedfields & LIBRAW_DNGFM_WHITE)
-      ? ifd.dng_levels.dng_whitelevel[0] : UINT16_MAX;
+      ? ifd.dng_levels.dng_whitelevel[0] : (1U << ifd.bps) - 1;
 }
 
 bool prepare_corrections(const tiff_ifd_t &ifd, double aspect, Corrections &out,
-                         bool caller_applies_stage3 = false)
+                         unsigned char stage3_mode = 0)
 {
   const auto &levels = ifd.dng_levels;
   const bool linear = ifd.samples == 3;
@@ -146,8 +148,9 @@ bool prepare_corrections(const tiff_ifd_t &ifd, double aspect, Corrections &out,
   out.stage2_height = out.height = active_height(ifd);
   if(levels.parsedfields & LIBRAW_DNGFM_OPCODE1)
   {
-    // The built-in LibRaw decoders have already applied their lookup table.
-    if(ifd.bps != 16 || ((ifd.comp == 1 || ifd.comp == 7) && ifd.lineartable_len))
+    // Built-in decoders retain sub-16-bit sample values in uint16_t, unless they applied a lookup table.
+    const bool builtin = ifd.comp == 1 || ifd.comp == 7;
+    if(builtin ? ifd.lineartable_len != 0 : ifd.bps != 16)
       return false;
     const auto &opcodes = levels.rawopcodes[0];
     dngio_opcode_plan *plan = nullptr;
@@ -191,13 +194,18 @@ bool prepare_corrections(const tiff_ifd_t &ifd, double aspect, Corrections &out,
   {
     const auto &opcodes = levels.rawopcodes[2];
     dngio_opcode_plan *plan = nullptr;
-    if(dngio_prepare_opcodes_u16(opcodes.data, opcodes.len, 3, out.stage2_width,
-                                 out.stage2_height, 3, aspect, &plan) != DNGIO_OK)
+    if(dngio_prepare_dng_opcodes(opcodes.data, opcodes.len, 3, out.stage2_width,
+                                 out.stage2_height, 3, aspect, stage3_mode & skip_lens, &plan) != DNGIO_OK)
       return false;
     out.stage3.reset(plan);
+    if((stage3_mode & skip_lens) && out.stage3->ops.empty())
+    {
+      out.stage3.reset();
+      return true;
+    }
     if(linear) dngio_opcode_output_bounds(plan, nullptr, nullptr, &out.width, &out.height);
     // CFA Stage 3 belongs after the caller demosaics the returned mosaic.
-    if(!linear && !caller_applies_stage3
+    if(!linear && !(stage3_mode & defer_stage3)
        && (!dngio_can_defer_mosaic_stage3(*out.stage3)
                    || out.stage2_width != active_width(ifd) || out.stage2_height != active_height(ifd)
                    || levels.default_crop[0] || levels.default_crop[1]
@@ -373,7 +381,7 @@ const tiff_ifd_t *LibRaw::native_dng_ifd(bool allow_builtin_mosaic) const
      || raw->extrasamples || raw->sample_format > 1
      || raw->samples != (linear ? 3 : 1)
      || (linear ? raw->bps < (lossy_jpeg ? 8 : 9) || raw->bps > (lossy_jpeg ? 8 : 16)
-                : raw->bps != 16)
+                : raw->bps < 8 || raw->bps > 16)
      || raw->t_fuji_width || raw->newsubfiletype
      || (raw->dng_levels.parsedfields & corrections)
      || raw->native_tile_width > UINT16_MAX || raw->native_tile_height > UINT16_MAX
@@ -438,12 +446,12 @@ const tiff_ifd_t *LibRaw::native_dng_ifd(bool allow_builtin_mosaic) const
 
 bool LibRaw::supports_native_dng() const
 {
-  const bool defer = libraw_internal_data.unpacker_data.native_defer_mosaic_stage3;
+  const auto mode = libraw_internal_data.unpacker_data.native_defer_mosaic_stage3;
   const auto *ifd = native_dng_ifd(true);
   Corrections plan;
-  return ifd && (ifd->samples == 3 || ifd->comp == 52546 || defer
+  return ifd && (ifd->samples == 3 || ifd->comp == 52546 || mode
                  || (ifd->dng_levels.parsedfields & (LIBRAW_DNGFM_OPCODE1 | LIBRAW_DNGFM_OPCODE2)))
-         && prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan, defer);
+         && prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan, mode);
 }
 
 int LibRaw::prepare_native_mosaic_stage3(dngio_opcode_plan **stage3)
@@ -452,11 +460,13 @@ int LibRaw::prepare_native_mosaic_stage3(dngio_opcode_plan **stage3)
      || (imgdata.progress_flags & LIBRAW_PROGRESS_LOAD_RAW)) return DNGIO_INVALID_ARGUMENT;
   const auto *ifd = native_dng_ifd(true);
   Corrections plan;
+  auto &mode = libraw_internal_data.unpacker_data.native_defer_mosaic_stage3;
   if(!ifd || ifd->samples != 1
-     || !prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan, true) || !plan.stage3)
+     || !prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan, mode | defer_stage3)
+     || (!plan.stage3 && !(mode & skip_lens)))
     return DNGIO_UNSUPPORTED;
   *stage3 = plan.stage3.release();
-  libraw_internal_data.unpacker_data.native_defer_mosaic_stage3 = true;
+  mode |= defer_stage3;
   return DNGIO_OK;
 }
 
@@ -468,6 +478,16 @@ extern "C" dngio_status dngio_libraw_prepare_mosaic_stage3(libraw_data_t *raw,
   if(!raw || !raw->parent_class) return DNGIO_INVALID_ARGUMENT;
   return static_cast<dngio_status>(
       static_cast<LibRaw *>(raw->parent_class)->prepare_native_mosaic_stage3(stage3));
+}
+
+extern "C" dngio_status dngio_libraw_skip_lens_corrections(libraw_data_t *raw)
+{
+  if(!raw || !raw->parent_class || !raw->idata.dng_version
+     || !(raw->progress_flags & LIBRAW_PROGRESS_IDENTIFY) || (raw->progress_flags & LIBRAW_PROGRESS_LOAD_RAW))
+    return DNGIO_INVALID_ARGUMENT;
+  auto *decoder = static_cast<LibRaw *>(raw->parent_class);
+  decoder->get_internal_data_pointer()->unpacker_data.native_defer_mosaic_stage3 |= skip_lens;
+  return DNGIO_OK;
 }
 
 extern "C" dngio_status dngio_libraw_render_mosaic_stage3(libraw_data_t *raw,
@@ -546,7 +566,8 @@ void LibRaw::native_finish_linear_dng()
     return;
   }
   if(!imgdata.rawdata.color4_image) return;
-  if(!prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan))
+  if(!prepare_corrections(*ifd, imgdata.sizes.pixel_aspect, plan,
+                          libraw_internal_data.unpacker_data.native_defer_mosaic_stage3))
     throw LIBRAW_EXCEPTION_UNSUPPORTED_FORMAT;
   if(!(plan.stage1 || plan.stage2 || plan.stage3)) return;
   if(imgdata.sizes.raw_pitch != imgdata.sizes.raw_width * 4U * sizeof(uint16_t))
@@ -675,6 +696,8 @@ void LibRaw::native_compressed_dng_load_raw()
   auto tiles = std::make_unique<uint16_t[]>(size_t(workers) * tile_samples);
   const unsigned decoder_threads = count == 1 ? threads : 1;
   const bool baseline_jpeg = ifd->comp == 34892;
+  const bool unpack_codes = !baseline_jpeg && ifd->bps < 16;
+  const unsigned max_code = (1U << ifd->bps) - 1;
 
   for(unsigned first = 0; first < count;)
   {
@@ -712,6 +735,11 @@ void LibRaw::native_compressed_dng_load_raw()
         failed |= status != DNGIO_UNSUPPORTED;
         continue;
       }
+
+      // The JPEG XL adapter returns full-range shorts. Restore the stored codes before Stage 1 and level mapping.
+      if(unpack_codes)
+        for(size_t p = 0; p < size_t(tw) * encoded_height * channels; ++p)
+          tile[p] = uint16_t((uint32_t(tile[p]) * max_code + 32767) / 65535);
 
       for(unsigned row = 0; row < copy_height; ++row)
         std::copy_n(tile + size_t(row) * tw * channels, std::min(tw, width - x) * channels,

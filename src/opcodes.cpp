@@ -567,9 +567,10 @@ void apply_warp(const Warp &warp, uint32_t width, uint32_t height,
 }
 
 
-dngio_status dngio_prepare_opcodes_u16(const void *opcodes, size_t opcode_bytes,
+dngio_status dngio_prepare_dng_opcodes(const void *opcodes, size_t opcode_bytes,
                                       unsigned stage, uint32_t width, uint32_t height,
-                                      unsigned channels, double aspect, dngio_opcode_plan **plan)
+                                      unsigned channels, double aspect, bool skip_lens,
+                                      dngio_opcode_plan **plan)
 {
   if(!plan) return DNGIO_INVALID_ARGUMENT;
   *plan = nullptr;
@@ -599,8 +600,16 @@ dngio_status dngio_prepare_opcodes_u16(const void *opcodes, size_t opcode_bytes,
       const size_t payload = be32(entry + 12);
       if(be32(entry + 4) > 0x01070100 || (be32(entry + 8) & ~3U)) return DNGIO_UNSUPPORTED;
 
+      const auto opcode = be32(entry);
+      // Earlier gain maps can be sensor calibration. Skip only post-demosaic shading maps.
+      if(skip_lens && stage == 3 && (opcode == 1 || opcode == 2 || opcode == 3 || opcode == 9 || opcode == 14))
+      {
+        entry += 16 + payload;
+        remaining -= 16 + payload;
+        continue;
+      }
       dngio_status status = DNGIO_UNSUPPORTED;
-      switch(be32(entry))
+      switch(opcode)
       {
         case 4:
         case 5:
@@ -670,6 +679,13 @@ dngio_status dngio_prepare_opcodes_u16(const void *opcodes, size_t opcode_bytes,
   {
     return DNGIO_OUT_OF_MEMORY;
   }
+}
+
+dngio_status dngio_prepare_opcodes_u16(const void *opcodes, size_t opcode_bytes,
+                                      unsigned stage, uint32_t width, uint32_t height,
+                                      unsigned channels, double aspect, dngio_opcode_plan **plan)
+{
+  return dngio_prepare_dng_opcodes(opcodes, opcode_bytes, stage, width, height, channels, aspect, false, plan);
 }
 
 void dngio_free_opcodes(dngio_opcode_plan *plan)

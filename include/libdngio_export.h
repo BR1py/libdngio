@@ -4,6 +4,8 @@
 #include "libdngio.h"
 #include <stdio.h>
 
+#define DNGIO_EXPORT_SAMPLE_DEPTH 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,6 +39,7 @@ typedef struct dngio_dng_export_options
   int jpeg_quality; /* Baseline JPEG LinearRaw, 1–100 or 0 for default. */
   dngio_jpeg_preview thumbnail, preview; /* Optional sRGB JPEGs using the raw orientation. */
   int preserve_raw_layout; /* Source DNG and output share the sensor geometry and sample levels. */
+  unsigned bits_per_sample; /* 0 uses the codec default. Otherwise 10, 12, 14 or 16, or 8 for baseline JPEG. */
 } dngio_dng_export_options;
 
 /* Read embedded metadata from a source RAW or DNG. The returned object can
@@ -71,14 +74,15 @@ dngio_status dngio_write_bayer_dng(FILE *output, const uint16_t *samples, size_t
                                   const dngio_bayer_metadata *metadata,
                                   dngio_dng_compression compression, int jxl_effort);
 
-/* Same stream contract. Set a custom JPEG XL distance for lossy output. */
+/* Same stream contract. CFA values and levels must fit the requested sample depth. */
 dngio_status dngio_write_bayer_dng_with_options(FILE *output, const uint16_t *samples, size_t capacity,
                                                uint32_t width, uint32_t height, size_t row_stride,
                                                const dngio_bayer_metadata *metadata,
                                                const dngio_dng_export_options *options);
 
 /* Write normalized, interleaved, 16-bit camera RGB, with sample stride per row.
- * The black and white levels are implicit. Use non-mosaic compression. */
+ * The black and white levels are implicit. Lower output depths round the
+ * normalized values. Use non-mosaic compression. */
 dngio_status dngio_write_linear_dng(FILE *output, const uint16_t *samples, size_t capacity,
                                    uint32_t width, uint32_t height, size_t row_stride,
                                    const dngio_bayer_metadata *metadata,

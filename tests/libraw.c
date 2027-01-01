@@ -9,14 +9,28 @@
 #include "libdngio_opencl.h"
 #endif
 
-static int unpack(libraw_data_t *raw, const char *path)
+static int unpack(libraw_data_t *raw, const char *path, int stage3, int skip_stage3)
 {
+  dngio_opcode_plan *plan = NULL;
   int result = libraw_open_file(raw, path);
+  if(!result && skip_stage3 && dngio_libraw_skip_lens_corrections(raw) != DNGIO_OK)
+    result = LIBRAW_FILE_UNSUPPORTED;
+  if(!result && (stage3 || skip_stage3) && dngio_libraw_prepare_mosaic_stage3(raw, &plan) != DNGIO_OK)
+    result = LIBRAW_FILE_UNSUPPORTED;
   if(!result && !dngio_libraw_supports_dng(raw)) result = LIBRAW_FILE_UNSUPPORTED;
   if(!result) result = libraw_unpack(raw);
   if(!result && ((!raw->rawdata.raw_image && !raw->rawdata.color3_image && !raw->rawdata.color4_image)
                  || (raw->process_warnings & LIBRAW_WARN_DNGSDK_PROCESSED)))
     result = LIBRAW_DATA_ERROR;
+  if(!result && stage3 && (dngio_libraw_render_mosaic_stage3(raw, plan) != DNGIO_OK
+                           || !(raw->process_warnings & LIBRAW_WARN_DNG_STAGE3_APPLIED)))
+    result = LIBRAW_DATA_ERROR;
+  // The generated fixture has a defective center pixel and a Stage 3 warp.
+  if(!result && skip_stage3 && (plan || (raw->process_warnings & LIBRAW_WARN_DNG_STAGE3_APPLIED)
+                               || !raw->rawdata.raw_image || raw->sizes.raw_width != 64
+                               || raw->sizes.raw_height != 64 || !raw->rawdata.raw_image[32 * 64 + 32]))
+    result = LIBRAW_DATA_ERROR;
+  dngio_free_opcodes(plan);
   if(result) fprintf(stderr, "%s: %s\n", path, libraw_strerror(result));
   return result;
 }
@@ -88,10 +102,12 @@ static int check_opencl(const libraw_data_t *cpu, const char *path)
 int main(int argc, char **argv)
 {
   const int opencl = argc == 3 && !strcmp(argv[2], "--opencl");
-  if(argc != 2 && !opencl) return 2;
+  const int stage3 = argc == 3 && !strcmp(argv[2], "--stage3");
+  const int skip_stage3 = argc == 3 && !strcmp(argv[2], "--skip-stage3");
+  if(argc != 2 && !opencl && !stage3 && !skip_stage3) return 2;
   libraw_data_t *raw = libraw_init(0);
   if(!raw) return 2;
-  int result = unpack(raw, argv[1]) != 0;
+  int result = unpack(raw, argv[1], stage3, skip_stage3) != 0;
 #ifdef DNGIO_LIBRAW_OPENCL
   if(!result && opencl) result = check_opencl(raw, argv[1]);
 #else

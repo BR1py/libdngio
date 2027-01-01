@@ -18,7 +18,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates cmake git ninja-build pkg-config \
-            libexiv2-dev libjpeg-dev libjxl-dev zlib1g-dev
+            libexiv2-dev libjpeg-dev libjxl-dev python3 zlib1g-dev
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -40,3 +40,8 @@ jobs:
         run: |
           ./build/dngio_export_test build/fixture-plain.dng build/fixture-jxl.dng
           ctest --test-dir build --output-on-failure
+      - name: Test optical correction and sensor repair
+        run: |
+          python3 tests/make-opcode-fixture.py build/fixture-opcodes.dng
+          ./build/dngio_libraw_test build/fixture-opcodes.dng --stage3
+          ./build/dngio_libraw_test build/fixture-opcodes.dng --skip-stage3
